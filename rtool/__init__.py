@@ -15,4 +15,4 @@ __all__ = ["APP_NAME", "APP_TAGLINE", "APP_VERSION"]
 
 APP_NAME = "冷柜 ColdLocker"
 APP_TAGLINE = "把正本原样冻进移动硬盘"
-APP_VERSION = "2.0.4"
+APP_VERSION = "2.0.5"

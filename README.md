@@ -1,4 +1,4 @@
-﻿# 冷柜 ColdLocker
+# 冷柜 ColdLocker
 
 > 把正本原样冻进移动硬盘
 
@@ -52,7 +52,8 @@
 │   ├─ updater.py          rclone 自更新
 │   ├─ fsutil.py           体积、剩余空间、路径比较等小工具
 │   └─ ui.py               控制台输入输出（UTF-8、颜色、对齐）
-├─ build_exe.bat           用 PyInstaller 打包成单文件 exe
+├─ build_exe.bat           用 PyInstaller 打包成单文件 exe（产物只有 coldlocker.exe）
+├─ coldlocker.exe          打包产物（运行 build_exe.bat 后生成，已 gitignore）
 ├─ config.example.json     配置模板（路径留空，首次运行会引导填写）
 ├─ LICENSE                 MIT
 ├─ rclone/
@@ -79,7 +80,7 @@
 | 方式 | 适合谁 | 操作 |
 | --- | --- | --- |
 | **便携 Python**（推荐） | 不想装 Python、想整个文件夹拷走 | 下载 [Windows embeddable package (64-bit)](https://www.python.org/downloads/windows/) 解压到本目录的 `python\` 文件夹，然后双击 `启动.bat` |
-| **打包成 exe** | 想双击就开、单个文件（约 10–15 MB） | 本机装有 Python 时运行 `build_exe.bat`，把 `dist\coldlocker.exe` 拷回本目录，双击即可 |
+| **打包成 exe** | 想双击就开、单个文件（约 10 MB） | 本机装有 Python 时运行 `build_exe.bat`，**直接在工具目录生成 `coldlocker.exe`**，中间产物自动清理；之后双击它或 `启动.bat` 都行 |
 | **系统 Python** | 自己电脑本来就有 Python | 双击 `启动.bat`（依次找 `coldlocker.exe` / `python\python.exe` / PATH 里的 python） |
 
 > 打包时如果报 `PyInstaller does not support Python 3.xx`，说明 PyInstaller 还没跟上你的 Python 版本，换 Python 3.10–3.13 再打包即可（工具本身在 3.14 上也能直接跑）。
@@ -444,6 +445,12 @@ python -m compileall rtool     # 语法检查
 ---
 
 ## 更新记录
+
+### v2.0.5
+
+- `build_exe.bat` 重写：打包后只留一个 `coldlocker.exe`（放在工具目录里，`启动.bat` 直接就能用），`build\`、`*.spec`、`dist\` 全部自动清掉；
+- 打包脚本会自动找 Python 3.10+（`python` 或 `py -3`），缺 PyInstaller 时自动装，失败时给出手动命令；
+- 打出来的 exe 约 10 MB，双击即用，不需要装 Python。
 
 ### v2.0.4
 
