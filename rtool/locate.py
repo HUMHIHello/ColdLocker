@@ -21,6 +21,9 @@ from pathlib import Path
 _RCLONE_VERSION_RE = re.compile(r"rclone\s+v?(\d+(?:\.\d+)+)", re.IGNORECASE)
 _VERSION_IN_DIR_RE = re.compile(r"rclone[-_ ]?v?(\d+(?:[._]\d+)*)", re.IGNORECASE)
 
+# rclone 的固定存放目录：更新后名字不变，省得每次跟着版本号改文件夹名
+RCLONE_DIR_NAME = "rclone"
+
 # 脚本目录里值得尝试的相对位置
 _RELATIVE_HINTS: tuple[str, ...] = (
     "rclone.exe",
@@ -84,6 +87,11 @@ def _common_install_paths() -> list[Path]:
     # 非 Windows 上的常见位置，顺手支持
     paths.extend([Path("/usr/bin/rclone"), Path("/usr/local/bin/rclone")])
     return paths
+
+
+def is_versioned_dir(path: Path) -> bool:
+    """文件夹名里带版本号吗（rclone-v1.76.0-windows-amd64 这种）。"""
+    return bool(_VERSION_IN_DIR_RE.search(path.name))
 
 
 def _versioned_dirs(script_dir: Path) -> list[Path]:

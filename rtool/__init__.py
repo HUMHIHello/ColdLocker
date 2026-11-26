@@ -1,4 +1,4 @@
-"""冷柜 ColdLocker —— 把正本原样冻进移动硬盘。
+﻿"""冷柜 ColdLocker —— 把正本原样冻进移动硬盘。
 
 模块划分：
     ui        控制台输入输出（UTF-8 编码、颜色、菜单助手）
@@ -15,4 +15,4 @@ __all__ = ["APP_NAME", "APP_TAGLINE", "APP_VERSION"]
 
 APP_NAME = "冷柜 ColdLocker"
 APP_TAGLINE = "把正本原样冻进移动硬盘"
-APP_VERSION = "1.5.0"
+APP_VERSION = "2.0.4"

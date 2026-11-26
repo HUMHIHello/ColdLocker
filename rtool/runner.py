@@ -125,11 +125,12 @@ def build_command(
     rclone_conf: Path | None,
     log_path: Path,
     dry_run: bool,
+    extra_args: list[str] | None = None,
 ) -> list[str]:
     """组装 rclone sync 命令。用户自定义参数在前，关键参数在后，避免被覆盖。"""
     command: list[str] = [str(rclone_exe), "sync", str(source), str(target)]
     command.extend(config.common_args)
-    command.extend(config.extra_args)
+    command.extend(config.extra_args if extra_args is None else extra_args)
     if dry_run:
         command.append("--dry-run")
     if rclone_conf is not None:
@@ -285,11 +286,13 @@ def run(
     label: str,
     position: str = "",
     quiet: bool = False,
+    extra_args: list[str] | None = None,
 ) -> RunResult:
     """执行一次 rclone sync，并把过程写进日志。
 
     quiet=True 时（预演用）不把 rclone 的控制台输出打到屏幕上，
     只记进日志——预演的结果我们只给一句统计，屏幕上没有滚动的必要。
+    extra_args 给定时覆盖 config.extra_args（编组可以有自己的额外参数）。
     """
     log_path = make_log_path(log_dir, dry_run=dry_run, label=label)
     command = build_command(
@@ -300,6 +303,7 @@ def run(
         rclone_conf=rclone_conf,
         log_path=log_path,
         dry_run=dry_run,
+        extra_args=extra_args,
     )
     result = RunResult(command=command, log_path=log_path, dry_run=dry_run)
 

@@ -24,11 +24,11 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from . import fsutil, locate, ui
+from . import APP_VERSION, fsutil, locate, ui
 
 DOWNLOAD_BASE = "https://downloads.rclone.org"
 VERSION_URL = f"{DOWNLOAD_BASE}/version.txt"
-USER_AGENT = "ColdLocker/1.5 (+https://github.com/HUMHIHello/coldlocker)"
+USER_AGENT = f"ColdLocker/{APP_VERSION} (+https://github.com/HUMHIHello/coldlocker)"
 
 _YOURS_RE = re.compile(r"^\s*yours\s*:\s*(\S+)", re.IGNORECASE)
 _LATEST_RE = re.compile(r"^\s*latest\s*:\s*(\S+)(?:\s+\(released ([^)]*)\))?", re.IGNORECASE)

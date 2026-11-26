@@ -16,6 +16,11 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+# 不在工具目录里留 __pycache__：那些 .pyc 是编译产物，会把源码的绝对路径
+# （比如 D:\...\rtool\app.py）一起写进去，打包发布时容易带出本机路径。
+# 代价是每次启动多编译几十毫秒，对这个体量可以忽略。
+sys.dont_write_bytecode = True
+
 # 单文件运行（python main.py）时把脚本目录放进搜索路径；
 # PyInstaller 打包后不需要，__file__ 指向的是临时解包目录。
 if not getattr(sys, "frozen", False):

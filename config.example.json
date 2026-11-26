@@ -1,10 +1,18 @@
 {
-  "version": 1,
-  "source": [],
-  "target": [],
+  "version": 2,
+  "active": "默认",
+  "groups": [
+    {
+      "name": "默认",
+      "source": [],
+      "target": [],
+      "subdirs": [],
+      "mode": "full",
+      "in_batch": true
+    }
+  ],
   "rclone_path": "",
   "rclone_config": "",
-  "subdirs": [],
   "common_args": [
     "--checksum",
     "--progress",

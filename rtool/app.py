@@ -1,11 +1,12 @@
-﻿"""菜单、业务流程与命令行入口。
+"""菜单、业务流程与命令行入口。
 
 流程上的核心原则（也是相对原 bat 最大的改动）：
 1. 任何「会动目标文件」的操作都先跑一次 --dry-run，把要复制/删除多少个文件摆出来，
    确认之后才真正执行；
-2. 目标端多余文件会被删除这件事，在执行前用红字重复提示；
-3. 单个子目录失败不影响整批，最后给一份汇总；
-4. 所有路径来自「命令行 → 配置 → 自动检测 → 交互输入」，不写死任何盘符。
+2. 镜像端多余文件会被删除这件事，在执行前用红字重复提示；
+3. 单个子目录 / 单个编组失败不影响整批，最后给一份汇总；
+4. 所有路径来自「命令行 → 配置 → 自动检测 → 交互输入」，不写死任何盘符；
+5. 测试和正式只有 rclone 的 --dry-run 开关不同，没有第二套流程。
 """
 
 from __future__ import annotations
@@ -14,6 +15,8 @@ import argparse
 import datetime
 import json
 import os
+import shutil
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import (
@@ -30,23 +33,33 @@ from . import (
 )
 
 _MAIN_MENU: list[tuple[str, str]] = [
-    ("1", "分析差异（只看，不改任何文件）"),
-    ("2", "同步到镜像盘（先分析，确认后执行）"),
-    ("3", "分析子目录（只看，不改）"),
-    ("4", "同步子目录到镜像盘（先分析，确认后执行）"),
-    ("5", "重新设置 正本 / 镜像 路径"),
-    ("6", "管理子目录列表"),
+    ("1", "分析当前编组（只看，不改任何文件）"),
+    ("2", "同步当前编组到镜像盘（先分析，确认后执行）"),
+    ("3", "分析全部编组"),
+    ("4", "同步全部编组（先分析，确认后执行）"),
+    ("5", "编组管理（切换 / 新建 / 编辑 / 删除）"),
+    ("6", "子目录列表（当前编组）"),
     ("7", "配置与环境"),
     ("8", "更新 rclone"),
     ("9", "查看日志"),
     ("0", "退出"),
 ]
 
-_COMMANDS = ["menu", "analyze", "sync", "analyze-sub", "sync-sub", "update", "check-update", "info"]
+_COMMANDS = ["menu", "analyze", "sync", "update", "check-update", "info", "groups"]
 
 
 class AppError(Exception):
     """可以直接显示给用户的错误。"""
+
+
+@dataclass
+class _Plan:
+    """一个准备执行的编组：解析好的正本/镜像 + 预演结果。"""
+
+    group: cfgmod.Group
+    source: Path
+    target: Path
+    previews: list[runner.RunResult] = field(default_factory=list)
 
 
 class App:
@@ -74,6 +87,35 @@ class App:
         self.failed = False
         self._log_dir: Path | None = None
 
+    # ------------------------------------------------------------------
+    # 当前编组
+    # ------------------------------------------------------------------
+    @property
+    def group(self) -> cfgmod.Group:
+        return self.config.active_group()
+
+    def _extra_args_for(self, group: cfgmod.Group | None = None) -> list[str]:
+        """编组自己写了 extra_args 就用它，否则用全局的。"""
+        group = group if group is not None else self.group
+        if group.extra_args is not None:
+            return list(group.extra_args)
+        return list(self.config.extra_args)
+
+    def _load_group_paths(self, group: cfgmod.Group | None = None) -> None:
+        """按编组的候选路径解析出当前正本 / 镜像。"""
+        group = group if group is not None else self.group
+        source_candidates: list[str] = []
+        if self.args.source:
+            source_candidates.append(self.args.source)
+        source_candidates.extend(group.path_candidates("source"))
+        self.source = self._pick_path(source_candidates)
+
+        target_candidates: list[str] = []
+        if self.args.target:
+            target_candidates.append(self.args.target)
+        target_candidates.extend(group.path_candidates("target"))
+        self.target = self._pick_path(target_candidates)
+
     # ==================================================================
     # 启动
     # ==================================================================
@@ -81,6 +123,13 @@ class App:
         self._load_config()
         self._resolve_rclone()
         self._resolve_rclone_conf()
+        group_arg = (getattr(self.args, "group", "") or "").strip()
+        if group_arg:
+            try:
+                self.config.use_group(group_arg)
+            except cfgmod.ConfigError as exc:
+                names = "、".join(self.config.group_names())
+                raise AppError(f"{exc}（现有编组：{names}）") from exc
         self._resolve_paths_from_config()
 
         if self.args.rclone_arg:
@@ -99,13 +148,31 @@ class App:
                         self.config = migrated
                         ui.ok(f"已从旧版 txt 配置迁移生成 {self.config_path.name}（旧文件改名保留为 *.legacy）")
                         return
-            self.config, notes = cfgmod.load(self.config_path)
+            self.config, notes, needs_save = cfgmod.load(self.config_path)
         except cfgmod.ConfigError as exc:
             raise AppError(str(exc)) from exc
         for note in notes:
             ui.warn(note)
+        if needs_save and self.config_path.exists():
+            self._upgrade_config_file()
         if self.verbose and self.config_path.exists():
             ui.info(f"配置已加载：{self.config_path}")
+
+    def _upgrade_config_file(self) -> None:
+        """把 v1 的扁平配置回写成 v2 的编组格式，旧文件先备份一份。"""
+        backup = self.config_path.with_name(self.config_path.name + ".v1.bak")
+        try:
+            if not backup.exists():
+                shutil.copy2(self.config_path, backup)
+        except OSError:
+            backup = None
+        try:
+            cfgmod.save(self.config_path, self.config)
+        except cfgmod.ConfigError as exc:
+            ui.warn(f"配置升级回写失败（不影响本次使用）：{exc}")
+            return
+        tail = f"，旧文件已备份为 {backup.name}" if backup is not None else ""
+        ui.ok(f"配置文件已升级为编组格式（v2）{tail}")
 
     def _resolve_rclone(self) -> None:
         configured = (self.args.rclone or self.config.rclone_path or "").strip()
@@ -146,6 +213,51 @@ class App:
         version = locate.rclone_version(str(installed)) or "未知"
         ui.ok(f"rclone v{version} 已安装到 {installed}")
 
+    def _tidy_rclone_dir(self, *, ask: bool) -> None:
+        """把 rclone-v1.76.0-windows-amd64 这类带版本号的文件夹整理成固定的 rclone\\。
+
+        这样更新 rclone 之后文件夹名不用跟着改，也不会出现「文件夹写着 1.73、里面是 1.76」。
+        只整理脚本目录下的，别的地方（PATH、Program Files）不动。
+        """
+        exe = self.rclone_exe
+        if exe is None:
+            return
+        folder = exe.parent
+        if not locate.is_versioned_dir(folder):
+            return
+        try:
+            inside_script_dir = folder.parent.resolve() == self.script_dir.resolve()
+        except OSError:
+            return
+        if not inside_script_dir:
+            return
+        target = self.script_dir / locate.RCLONE_DIR_NAME
+        if target.exists():
+            if self.verbose:
+                ui.warn(f"{target.name}\\ 已存在，{folder.name} 没动（可以手动合并）。")
+            return
+        if ask:
+            ui.blank()
+            ui.info(f"rclone 现在放在带版本号的文件夹里：{folder.name}")
+            ui.info(f"整理成固定的 {target.name}\\ 之后，更新 rclone 就不用再管文件夹名。")
+            if not ui.ask_yes_no("现在整理吗？", True):
+                return
+        try:
+            folder.rename(target)
+        except OSError as exc:
+            ui.warn(f"文件夹改名失败（{exc}），继续用原来的：{folder}")
+            return
+        locate.clear_version_cache()
+        self.rclone_exe = target / exe.name
+        ui.ok(f"已把 {folder.name} 整理成 {target.name}\\")
+        old = target / "rclone.old.exe"
+        try:
+            if old.is_file():
+                size = fsutil.human_size(old.stat().st_size)
+                ui.info(f"旧版本备份：{target.name}\\{old.name}（{size}），用不上可以删掉。")
+        except OSError:
+            pass
+
     def _resolve_rclone_conf(self) -> None:
         configured = (self.args.rclone_conf or self.config.rclone_config or "").strip()
         path, origin = locate.find_rclone_config(self.script_dir, configured)
@@ -158,17 +270,7 @@ class App:
         # 本地路径同步不需要 rclone.conf，找不到不报错
 
     def _resolve_paths_from_config(self) -> None:
-        source_candidates: list[str] = []
-        if self.args.source:
-            source_candidates.append(self.args.source)
-        source_candidates.extend(self.config.path_candidates("source"))
-        self.source = self._pick_path(source_candidates)
-
-        target_candidates: list[str] = []
-        if self.args.target:
-            target_candidates.append(self.args.target)
-        target_candidates.extend(self.config.path_candidates("target"))
-        self.target = self._pick_path(target_candidates)
+        self._load_group_paths()
 
     @staticmethod
     def _pick_path(candidates: list[str]) -> Path | None:
@@ -202,13 +304,14 @@ class App:
     # 主菜单
     # ==================================================================
     def run_menu(self) -> int:
+        self._tidy_rclone_dir(ask=True)
         self._first_run_setup()
         handlers = {
-            "1": self.action_analyze_all,
-            "2": self.action_sync_all,
-            "3": self.action_analyze_subdirs,
-            "4": self.action_sync_subdirs,
-            "5": self.action_set_paths,
+            "1": self.action_analyze_current,
+            "2": self.action_sync_current,
+            "3": self.action_analyze_batch,
+            "4": self.action_sync_batch,
+            "5": self.action_manage_groups,
             "6": self.action_manage_subdirs,
             "7": self.action_config_menu,
             "8": self.action_update_rclone,
@@ -244,14 +347,20 @@ class App:
         ui.header(f"欢迎使用 {APP_NAME} v{APP_VERSION}", APP_TAGLINE)
         print("  正本：你平时在用的文件夹，工具只读它，永远不会改动。")
         print("  镜像：移动硬盘上那份拷贝，会被同步成正本的样子；镜像里多出来的文件会被删除。")
+        print("  一组「正本 + 镜像 + 子目录」就是一个编组；需要备份多处就多建几个编组。")
         ui.blank()
         if not ui.ask_yes_no("还没有设置路径，现在设置吗？", True):
-            ui.info("可以稍后在菜单 [5] 里设置。")
+            ui.info("可以稍后在菜单 [5] 编组管理 里设置。")
             return
         if not self.ensure_paths():
-            ui.info("已取消，可以稍后在菜单 [5] 里设置。")
+            ui.info("已取消，可以稍后在菜单 [5] 编组管理 里设置。")
             return
+        if not self.group.name or self.group.name == cfgmod.DEFAULT_GROUP_NAME:
+            new_name = ui.ask("给这个编组起个名字", self.group.name)
+            if new_name:
+                self._rename_group(self.group, new_name)
         ui.blank()
+        ui.kv("编组", self.group.name)
         ui.kv("正本", str(self.source))
         ui.kv("镜像", str(self.target))
         ui.blank()
@@ -266,12 +375,14 @@ class App:
             ui.header(f"{APP_NAME}   v{APP_VERSION}", f"{APP_TAGLINE} · rclone v{version}")
         else:
             ui.header(f"{APP_NAME}   v{APP_VERSION}", f"{APP_TAGLINE} · " + ui.red("未找到 rclone"))
+        batch_mark = "" if self.group.in_batch else ui.dim("（不参与批量）")
+        ui.kv("编组", f"{self.group.name}  ·  {self.group.mode_text()} {batch_mark}".rstrip())
         ui.kv("正本", self._path_display(self.source))
         ui.kv("镜像", self._path_display(self.target))
-        if self.config.subdirs:
-            preview = "、".join(self.config.subdirs[:5])
-            if len(self.config.subdirs) > 5:
-                preview += f" 等 {len(self.config.subdirs)} 个"
+        if self.group.subdirs:
+            preview = "、".join(self.group.subdirs[:5])
+            if len(self.group.subdirs) > 5:
+                preview += f" 等 {len(self.group.subdirs)} 个"
             ui.kv("子目录", preview)
         else:
             ui.kv("子目录", ui.dim("未设置（同步全部）"))
@@ -373,25 +484,51 @@ class App:
 
     def _remember_source(self, path: Path) -> None:
         self.source = path
-        merged = self._merge_candidates(self.config.source, path)
-        if merged != self.config.source:
-            self.config.source = merged
+        merged = self._merge_candidates(self.group.source, path)
+        if merged != self.group.source:
+            self.group.source = merged
             self.dirty = True
 
     def _remember_target(self, path: Path) -> None:
         self.target = path
-        merged = self._merge_candidates(self.config.target, path)
-        if merged != self.config.target:
-            self.config.target = merged
+        merged = self._merge_candidates(self.group.target, path)
+        if merged != self.group.target:
+            self.group.target = merged
             self.dirty = True
+
+    def _rename_group(self, group: cfgmod.Group, new_name: str) -> bool:
+        name = new_name.strip()
+        if not name:
+            return False
+        if name == group.name:
+            return True
+        if self.config.get_group(name) is not None:
+            ui.error(f"已经有叫「{name}」的编组了。")
+            return False
+        was_active = self.config.active == group.name
+        group.name = name
+        if was_active:
+            self.config.active = name
+        self.dirty = True
+        return True
 
     # ==================================================================
     # 检查与执行
     # ==================================================================
-    def _preflight(self) -> preflight.Preflight | None:
-        if self.source is None or self.target is None:
+    def _preflight(
+        self,
+        source: Path | None = None,
+        target: Path | None = None,
+        *,
+        allow_prompt: bool | None = None,
+    ) -> preflight.Preflight | None:
+        source = source if source is not None else self.source
+        target = target if target is not None else self.target
+        if source is None or target is None:
             return None
-        report = preflight.check(self.source, self.target, check_space=self.config.check_space)
+        if allow_prompt is None:
+            allow_prompt = self.interactive and not self.args.yes
+        report = preflight.check(source, target, check_space=self.config.check_space)
         ui.section("执行前检查")
         for label, value in preflight.describe(report):
             ui.kv(label, value)
@@ -404,21 +541,21 @@ class App:
             ui.warn(warning)
 
         if not report.target_exists:
-            if self.interactive and not self.args.yes:
-                if not self._ask_yes_no("create_target", f"镜像文件夹还不存在，创建 {self.target} ？"):
+            if allow_prompt:
+                if not self._ask_yes_no("create_target", f"镜像文件夹还不存在，创建 {target} ？"):
                     return None
-            if not fsutil.ensure_dir(self.target):
-                ui.error(f"无法创建镜像文件夹：{self.target}")
+            if not fsutil.ensure_dir(target):
+                ui.error(f"无法创建镜像文件夹：{target}")
                 return None
-            ui.ok(f"已创建镜像文件夹：{self.target}")
+            ui.ok(f"已创建镜像文件夹：{target}")
             report.target_exists = True
             report.warnings = [w for w in report.warnings if "镜像文件夹不存在" not in w]
 
-        if report.warnings and self.interactive and not self.args.yes:
-            if not self._ask_yes_no("continue_warnings", "存在以上提示，仍要继续吗？"):
-                return None
-        if report.space_short and not self.interactive:
-            ui.warn("镜像端可用空间可能不足，继续执行。")
+        # 警告只打印、不追问：要不要执行统一放到后面的「执行前确认」里去定，
+        # 免得同一个风险问两遍（先问"仍要继续吗"，再问 DELETE），
+        # 也免得那句"仍要继续吗"被当成"Y 就开同步"。
+        if report.warnings:
+            print(ui.dim("  以上只是提示；会不会真的动文件，取决于后面的执行前确认。"))
         return report
 
     def _run(
@@ -429,7 +566,9 @@ class App:
         dry_run: bool,
         label: str,
         position: str = "",
+        group: cfgmod.Group | None = None,
     ) -> runner.RunResult:
+        group = group if group is not None else self.group
         assert self.rclone_exe is not None
         ui.section(f"{'预演' if dry_run else '同步'}：{position or '全部'}")
         if dry_run:
@@ -445,6 +584,7 @@ class App:
             label=label,
             position=position,
             quiet=dry_run and not self.verbose,
+            extra_args=self._extra_args_for(group),
         )
         self._report(result)
         if result.interrupted:
@@ -485,39 +625,178 @@ class App:
                 print("  " + line)
 
     # ------------------------------------------------------------------
-    # 全量
+    # 任务：一个编组 = 一对或若干对路径
     # ------------------------------------------------------------------
-    def action_analyze_all(self) -> None:
+    def _jobs_for_group(
+        self, group: cfgmod.Group, source: Path, target: Path
+    ) -> tuple[list[tuple[str, Path, Path]], list[str]]:
+        """编组要做的活：全量模式一对路径，子目录模式若干对。
+
+        返回 (任务列表, 被跳过的子目录名)；任务名为空字符串表示「全部」。
+        """
+        if group.mode == "subdirs":
+            return self._collect_subdir_pairs(group, source, target)
+        return [("", source, target)], []
+
+    @staticmethod
+    def _job_position(group: cfgmod.Group, name: str, index: int, total: int) -> str:
+        if not name:
+            return f"{group.name} · 全部"
+        return f"{group.name} · 子目录 {index}/{total}：{name}"
+
+    @staticmethod
+    def _job_label(group: cfgmod.Group, name: str) -> str:
+        return f"{group.name}-sub-{name}" if name else f"{group.name}-all"
+
+    def _preview_jobs(
+        self, group: cfgmod.Group, source: Path, target: Path
+    ) -> list[runner.RunResult] | None:
+        """对编组里所有任务跑一遍预演，返回每项结果；没活可干时返回 None。"""
+        pairs, missing = self._jobs_for_group(group, source, target)
+        for name in missing:
+            ui.warn(f"正本里没有这个子目录，已跳过：{name}")
+        if not pairs:
+            ui.error(f"编组「{group.name}」没有可处理的子目录。")
+            return None
+        results: list[runner.RunResult] = []
+        for index, (name, src, dst) in enumerate(pairs, 1):
+            results.append(
+                self._run(
+                    src,
+                    dst,
+                    dry_run=True,
+                    label=self._job_label(group, name),
+                    position=self._job_position(group, name, index, len(pairs)),
+                    group=group,
+                )
+            )
+        return results
+
+    def _execute_jobs(self, group: cfgmod.Group, source: Path, target: Path) -> list[str]:
+        """真正执行编组里的所有任务，返回失败任务的名字。"""
+        pairs, _ = self._jobs_for_group(group, source, target)
+        failed: list[str] = []
+        for index, (name, src, dst) in enumerate(pairs, 1):
+            result = self._run(
+                src,
+                dst,
+                dry_run=False,
+                label=self._job_label(group, name),
+                position=self._job_position(group, name, index, len(pairs)),
+                group=group,
+            )
+            if not result.ok:
+                failed.append(name or "全部")
+        return failed
+
+    # ------------------------------------------------------------------
+    # 当前编组
+    # ------------------------------------------------------------------
+    def action_analyze_current(self) -> None:
         if not self.ensure_paths():
             return
         if self._preflight() is None:
             ui.pause()
             return
-        self._run(self.source, self.target, dry_run=True, label="all", position="全部")
+        self._preview_jobs(self.group, self.source, self.target)
         ui.pause()
 
-    def action_sync_all(self) -> None:
+    def action_sync_current(self) -> None:
         if not self.ensure_paths():
             return
         if self._preflight() is None:
             ui.pause()
             return
-        preview = self._run(self.source, self.target, dry_run=True, label="all", position="全部")
-        if not self._confirm("全部", [preview]):
+        if self.source is None or self.target is None:
             ui.pause()
             return
-        result = self._run(self.source, self.target, dry_run=False, label="all", position="全部")
-        if not result.ok:
+        previews = self._preview_jobs(self.group, self.source, self.target)
+        if previews is None:
+            ui.pause()
+            return
+        if not self._confirm([_Plan(self.group, self.source, self.target, previews)]):
+            ui.pause()
+            return
+        failed = self._execute_jobs(self.group, self.source, self.target)
+        if failed:
             self.failed = True
+            ui.warn(f"{len(failed)} 个任务失败，详见日志。")
+        ui.pause()
+
+    # ------------------------------------------------------------------
+    # 全部编组（批量）
+    # ------------------------------------------------------------------
+    def _batch_groups(self) -> list[cfgmod.Group]:
+        groups = self.config.batch_groups()
+        if not groups:
+            raise AppError("没有参与批量的编组：在 [5] 编组管理里把「参与批量」打开。")
+        return groups
+
+    def _resolve_group_paths(self, group: cfgmod.Group) -> tuple[Path | None, Path | None]:
+        source = self._pick_path(group.path_candidates("source"))
+        target = self._pick_path(group.path_candidates("target"))
+        return source, target
+
+    def action_analyze_batch(self) -> None:
+        groups = self._batch_groups()
+        for group in groups:
+            ui.section(f"编组：{group.name} · {group.mode_text()}")
+            source, target = self._resolve_group_paths(group)
+            if source is None or target is None:
+                ui.warn("跳过：这个编组还没有设置正本 / 镜像。")
+                continue
+            if self._preflight(source, target, allow_prompt=False) is None:
+                ui.warn("跳过：执行前检查没通过。")
+                continue
+            self._preview_jobs(group, source, target)
+        ui.pause()
+
+    def action_sync_batch(self) -> None:
+        groups = self._batch_groups()
+        plans: list[_Plan] = []
+        for group in groups:
+            ui.section(f"编组：{group.name} · {group.mode_text()}")
+            source, target = self._resolve_group_paths(group)
+            if source is None or target is None:
+                ui.warn("跳过：这个编组还没有设置正本 / 镜像。")
+                continue
+            if self._preflight(source, target, allow_prompt=False) is None:
+                ui.warn("跳过：执行前检查没通过。")
+                continue
+            previews = self._preview_jobs(group, source, target)
+            if previews is None:
+                continue
+            plans.append(_Plan(group, source, target, previews))
+        if not plans:
+            ui.warn("没有可以执行的编组。")
+            ui.pause()
+            return
+        if not self._confirm(plans):
+            ui.pause()
+            return
+
+        summary: list[tuple[cfgmod.Group, list[str]]] = []
+        for plan in plans:
+            ui.section(f"同步编组：{plan.group.name}")
+            summary.append((plan.group, self._execute_jobs(plan.group, plan.source, plan.target)))
+        ui.section("批量结果")
+        for group, failed in summary:
+            if failed:
+                self.failed = True
+                ui.error(f"{group.name}：{len(failed)} 个任务失败")
+            else:
+                ui.ok(f"{group.name}：完成")
         ui.pause()
 
     # ------------------------------------------------------------------
     # 子目录
     # ------------------------------------------------------------------
-    def _subdir_names(self) -> list[str]:
+    def _subdir_names(self, group: cfgmod.Group | None = None) -> list[str]:
+        group = group if group is not None else self.group
         if self.args.subdir:
-            return [self._clean_subdir(name) for name in self.args.subdir if self._clean_subdir(name)]
-        return list(self.config.subdirs)
+            cleaned = [self._clean_subdir(name) for name in self.args.subdir]
+            return [name for name in cleaned if name]
+        return list(group.subdirs)
 
     @staticmethod
     def _clean_subdir(name: str) -> str:
@@ -531,121 +810,63 @@ class App:
             return ""
         return text
 
-    def _collect_subdir_pairs(self) -> tuple[list[tuple[str, Path, Path]], list[str]]:
-        assert self.source is not None and self.target is not None
+    def _collect_subdir_pairs(
+        self,
+        group: cfgmod.Group | None = None,
+        source: Path | None = None,
+        target: Path | None = None,
+    ) -> tuple[list[tuple[str, Path, Path]], list[str]]:
+        group = group if group is not None else self.group
+        source = source if source is not None else self.source
+        target = target if target is not None else self.target
+        assert source is not None and target is not None
         pairs: list[tuple[str, Path, Path]] = []
         missing: list[str] = []
-        for name in self._subdir_names():
-            source_dir = self.source / name
+        for name in self._subdir_names(group):
+            source_dir = source / name
             if source_dir.is_dir():
-                pairs.append((name, source_dir, self.target / name))
+                pairs.append((name, source_dir, target / name))
             else:
                 missing.append(name)
         return pairs, missing
 
-    def _ensure_subdirs(self) -> bool:
-        if self._subdir_names():
+    def _ensure_subdirs(self, group: cfgmod.Group | None = None) -> bool:
+        if self._subdir_names(group):
             return True
         if not self.interactive:
-            raise AppError("子目录列表为空，请先运行 `main.py menu` 在「管理子目录列表」里添加。")
-        ui.warn("子目录列表为空。")
+            raise AppError("子目录列表为空，请先运行 `main.py menu` 在「子目录列表」里添加。")
+        ui.warn("当前编组的子目录列表为空。")
         if ui.ask_yes_no("是否现在设置子目录列表？", True):
             self.action_manage_subdirs()
-            return bool(self._subdir_names())
+            return bool(self._subdir_names(group))
         return False
 
-    def action_analyze_subdirs(self) -> None:
-        if not self.ensure_paths():
-            return
-        if not self._ensure_subdirs():
-            ui.pause()
-            return
-        if self._preflight() is None:
-            ui.pause()
-            return
-        pairs, missing = self._collect_subdir_pairs()
-        for name in missing:
-            ui.warn(f"正本里没有这个子目录，已跳过：{name}")
-        if not pairs:
-            ui.error("列表里没有任何存在于正本里的子目录。")
-            ui.pause()
-            return
-        for index, (name, source_dir, target_dir) in enumerate(pairs, 1):
-            self._run(
-                source_dir,
-                target_dir,
-                dry_run=True,
-                label=f"sub-{name}",
-                position=f"子目录 {index}/{len(pairs)}：{name}",
-            )
-        ui.pause()
-
-    def action_sync_subdirs(self) -> None:
-        if not self.ensure_paths():
-            return
-        if not self._ensure_subdirs():
-            ui.pause()
-            return
-        if self._preflight() is None:
-            ui.pause()
-            return
-        pairs, missing = self._collect_subdir_pairs()
-        for name in missing:
-            ui.warn(f"正本里没有这个子目录，已跳过：{name}")
-        if not pairs:
-            ui.error("列表里没有任何存在于正本里的子目录。")
-            ui.pause()
-            return
-
-        previews: list[runner.RunResult] = []
-        for index, (name, source_dir, target_dir) in enumerate(pairs, 1):
-            previews.append(
-                self._run(
-                    source_dir,
-                    target_dir,
-                    dry_run=True,
-                    label=f"sub-{name}",
-                    position=f"子目录 {index}/{len(pairs)}：{name}",
-                )
-            )
-        if not self._confirm(f"{len(pairs)} 个子目录", previews):
-            ui.pause()
-            return
-
-        failed_names: list[str] = []
-        for index, (name, source_dir, target_dir) in enumerate(pairs, 1):
-            result = self._run(
-                source_dir,
-                target_dir,
-                dry_run=False,
-                label=f"sub-{name}",
-                position=f"子目录 {index}/{len(pairs)}：{name}",
-            )
-            if not result.ok:
-                failed_names.append(name)
-
-        ui.section("批量结果")
-        for name in failed_names:
-            ui.error(f"{name}：失败")
-            self.failed = True
-        if failed_names:
-            ui.warn(f"共 {len(failed_names)}/{len(pairs)} 个子目录失败，详见日志。")
-        else:
-            ui.ok(f"{len(pairs)} 个子目录全部同步成功。")
-        ui.pause()
-
-    def _confirm(self, mode: str, previews: list[runner.RunResult]) -> bool:
-        """执行前的方向确认。普通同步要打 SYNC，删除量大时要打 DELETE（可用配置关掉前者）。"""
-        total_copy = sum(item.stats.planned_copy for item in previews)
-        total_delete = sum(item.stats.to_delete for item in previews)
-        total_errors = sum(item.stats.errors for item in previews)
+    # ------------------------------------------------------------------
+    # 执行前确认
+    # ------------------------------------------------------------------
+    def _confirm(self, plans: list["_Plan"]) -> bool:
+        """执行前确认。普通同步要打 SYNC，删除量大时要打 DELETE（可用配置调分级）。"""
+        total_copy = sum(item.stats.planned_copy for plan in plans for item in plan.previews)
+        total_delete = sum(item.stats.to_delete for plan in plans for item in plan.previews)
+        total_errors = sum(item.stats.errors for plan in plans for item in plan.previews)
 
         ui.section("执行前确认")
-        ui.kv("方向", ui.bold(f"正本 {self.source}  →  镜像 {self.target}"))
-        ui.kv("范围", mode)
-        ui.kv("预览", f"将新增/更新 {ui.bold(str(total_copy))} 个文件，删除 {ui.bold(str(total_delete))} 个文件")
-        if self.source is not None and self.target is not None:
-            free = fsutil.free_space(self.target if self.target.is_dir() else self.target.parent)
+        if len(plans) == 1:
+            plan = plans[0]
+            ui.kv("编组", plan.group.name)
+            ui.kv("方向", ui.bold(f"正本 {plan.source}  →  镜像 {plan.target}"))
+            ui.kv("范围", plan.group.mode_text())
+        else:
+            ui.kv("编组", f"{len(plans)} 个（批量）")
+            ui.blank()
+            print(f"  {ui.pad('编组', 18)}{'将新增/更新':>12}{'将删除':>10}")
+            for plan in plans:
+                copy = sum(item.stats.planned_copy for item in plan.previews)
+                delete = sum(item.stats.to_delete for item in plan.previews)
+                print(f"  {ui.pad(plan.group.name, 18)}{copy:>12}{delete:>10}")
+        ui.kv("合计", f"将新增/更新 {ui.bold(str(total_copy))} 个文件，删除 {ui.bold(str(total_delete))} 个文件")
+        if len(plans) == 1:
+            free = fsutil.free_space(plans[0].target if plans[0].target.is_dir() else plans[0].target.parent)
             if free is not None:
                 ui.kv("镜像可用", fsutil.human_size(free))
         ui.blank()
@@ -664,6 +885,7 @@ class App:
         dangerous = total_delete > 20 or (total_delete > 0 and total_copy == 0)
         ui.blank()
         if dangerous and level >= 2:
+            print(ui.bold("  下面输入 DELETE 才会真正开始同步；在这之前的一切都只是预演。"))
             print(
                 ui.red(
                     "  预览显示这次会产生大量删除（或只删不增），"
@@ -672,42 +894,229 @@ class App:
             )
             return ui.confirm_word("确认无误请输入 DELETE 开始同步（直接回车取消）", "DELETE")
         if level >= 3:
+            print(ui.bold("  下面输入 SYNC 才会真正开始同步；在这之前的一切都只是预演。"))
             print(ui.dim("  这一步可以在 [7] 配置与环境 里调成「标准」或「宽松」，之后按 Y 即可。"))
             return ui.confirm_word("确认无误请输入 SYNC 开始同步（直接回车取消）", "SYNC")
-        return ui.ask_yes_no("确认开始同步？", self.config.answer_default("sync_enter_yes"))
+        return ui.ask_yes_no("确认开始同步？（在这之前的一切都只是预演）", self.config.answer_default("sync_enter_yes"))
 
     # ------------------------------------------------------------------
-    # 路径设置
+    # 编组管理
     # ------------------------------------------------------------------
-    def action_set_paths(self) -> None:
-        ui.clear()
-        ui.header("重新设置路径")
-        ui.kv("当前正本", str(self.source) if self.source else "未设置")
-        ui.kv("当前镜像", str(self.target) if self.target else "未设置")
-        ui.blank()
-        ui.info("直接回车表示保留原值。")
-        raw = ui.ask("新的正本路径")
-        if raw:
-            candidate = Path(fsutil.normalize_path(raw))
-            if candidate.is_dir():
-                self._remember_source(candidate)
-                ui.ok(f"正本已设为：{candidate}")
+    @staticmethod
+    def _path_short(path: Path | None, width: int = 50) -> str:
+        if path is None:
+            return "未设置"
+        return ui.truncate(str(path), width)
+
+    def action_manage_groups(self) -> None:
+        while True:
+            ui.clear()
+            ui.header("编组管理", "一个编组 = 一套 正本 → 镜像 + 自己的子目录列表")
+            for index, group in enumerate(self.config.groups, 1):
+                mark = ui.cyan("→") if group.name == self.config.active else " "
+                extra = "" if group.in_batch else ui.dim("   [不参与批量]")
+                print(f"  {mark} [{index}] {ui.pad(group.name, 18)}{group.mode_text()}{extra}")
+                source, target = self._resolve_group_paths(group)
+                print(ui.dim(f"        {self._path_short(source)}  →  {self._path_short(target)}"))
+            ui.blank()
+            print(
+                f"  输入序号切换编组；或 {ui.cyan('[n]')} 新建   {ui.cyan('[e]')} 编辑当前   "
+                f"{ui.cyan('[d]')} 删除   {ui.cyan('[0]')} 返回"
+            )
+            ui.blank()
+            raw = ui.ask("请选择").strip().lower()
+            if raw in ("0", ""):
+                return
+            if raw == "n":
+                self._create_group()
+            elif raw == "e":
+                self._edit_group(self.group)
+            elif raw == "d":
+                self._delete_groups()
+            elif raw.isdigit() and 1 <= int(raw) <= len(self.config.groups):
+                self._switch_group(self.config.groups[int(raw) - 1])
             else:
-                ui.error(f"路径不可用，未修改：{candidate}")
-        raw = ui.ask("新的镜像路径")
-        if raw:
-            candidate = Path(fsutil.normalize_path(raw))
-            if candidate.is_dir():
-                self._remember_target(candidate)
-                ui.ok(f"镜像已设为：{candidate}")
-            elif not candidate.exists() and not locate.describe_missing_drive(str(candidate)):
-                if self._ask_yes_no("create_target", f"镜像不存在，创建 {candidate} ？") and fsutil.ensure_dir(candidate):
-                    self._remember_target(candidate)
-                    ui.ok(f"镜像已设为：{candidate}")
-            else:
-                ui.error(f"路径不可用，未修改：{candidate}")
-        if self.dirty and self._ask_yes_no("save_config", "是否把新路径保存到配置文件？"):
+                ui.warn("无效的输入。")
+                ui.pause()
+
+    def _switch_group(self, group: cfgmod.Group) -> None:
+        self.config.active = group.name
+        self._load_group_paths(group)
+        self.dirty = True
+        self._save_config()
+        ui.ok(f"已切换到编组：{group.name}（{group.mode_text()}）")
+        ui.pause()
+
+    def _create_group(self) -> None:
+        default_name = f"编组{len(self.config.groups) + 1}"
+        name = ui.ask("新编组的名字", default_name)
+        if not name:
+            return
+        group = self.config.add_group(cfgmod.Group(name=name))
+        self.config.active = group.name
+        self._load_group_paths(group)
+        self.dirty = True
+        self._save_config()
+        ui.ok(f"已新建编组「{group.name}」，接着设置它的路径。")
+        self._edit_group(group)
+
+    def _show_candidates(self, label: str, paths: list[str], resolved: Path | None) -> None:
+        """显示一个编组的候选路径（多个候选 = 换盘符时能自动回退）。"""
+        if not paths:
+            ui.kv(label, ui.yellow("未设置"))
+            return
+        first = paths[0] + ("（当前使用）" if resolved is not None and str(resolved) == paths[0] else "")
+        ui.kv(label, first)
+        for index, path in enumerate(paths[1:], 2):
+            mark = "（当前使用）" if resolved is not None and str(resolved) == path else ""
+            print(f"      {ui.dim(f'备选 {index - 1}')} {path} {ui.dim(mark)}".rstrip())
+
+    # ------------------------------------------------------------------
+    # 编辑编组：二级菜单，改哪项就只问哪项
+    # ------------------------------------------------------------------
+    def _edit_group(self, group: cfgmod.Group) -> None:
+        handlers: dict[str, tuple[str, object]] = {
+            "1": ("改名字", lambda: self._edit_group_name(group)),
+            "2": ("改正本目录", lambda: self._edit_group_path(group, "source")),
+            "3": ("改镜像目录", lambda: self._edit_group_path(group, "target")),
+            "4": ("改同步模式（全量 / 子目录列表）", lambda: self._edit_group_mode(group)),
+            "5": ("切换是否参与「同步全部编组」", lambda: self._edit_group_batch(group)),
+            "6": ("查看 / 清理候选路径", lambda: self._edit_group_candidates(group)),
+        }
+        while True:
+            ui.clear()
+            source, target = self._resolve_group_paths(group)
+            ui.header(f"编辑编组：{group.name}")
+            self._show_candidates("正本", group.source, source)
+            self._show_candidates("镜像", group.target, target)
+            ui.kv("同步模式", group.mode_text())
+            ui.kv("参与批量", "是" if group.in_batch else "否")
+            ui.blank()
+            for key, (label, _handler) in handlers.items():
+                print(f"  {ui.cyan('[' + key + ']')} {label}")
+            print(f"  {ui.cyan('[0]')} 返回")
+            ui.blank()
+            choice = ui.ask("请选择").strip()
+            if choice in ("0", ""):
+                return
+            entry = handlers.get(choice)
+            if entry is None:
+                ui.warn("无效的选择。")
+                ui.pause()
+                continue
+            handler = entry[1]
+            handler()  # type: ignore[operator]
+
+    def _edit_group_name(self, group: cfgmod.Group) -> None:
+        ui.section("改名字")
+        new_name = ui.ask("新名字", group.name)
+        if not new_name or new_name == group.name:
+            return
+        if self._rename_group(group, new_name):
+            ui.ok(f"已改名为：{group.name}")
             self._save_config()
+        ui.pause()
+
+    def _edit_group_path(self, group: cfgmod.Group, kind: str) -> None:
+        label = "正本" if kind == "source" else "镜像"
+        ui.section(f"改{label}目录")
+        source, target = self._resolve_group_paths(group)
+        paths = group.source if kind == "source" else group.target
+        self._show_candidates(f"当前{label}", paths, source if kind == "source" else target)
+        raw = ui.ask(f"新的{label}目录（回车取消；填了会替换掉原有候选）")
+        if not raw:
+            return
+        candidate = Path(fsutil.normalize_path(raw))
+        if candidate.is_dir():
+            setattr(group, kind, [str(candidate)])
+            ui.ok(f"{label}：{candidate}")
+        elif kind == "target" and not candidate.exists() and not locate.describe_missing_drive(str(candidate)):
+            if not self._ask_yes_no("create_target", f"镜像不存在，创建 {candidate} ？"):
+                return
+            if not fsutil.ensure_dir(candidate):
+                ui.error(f"无法创建：{candidate}")
+                ui.pause()
+                return
+            group.target = [str(candidate)]
+            ui.ok(f"镜像：{candidate}")
+        else:
+            ui.error(f"路径不可用，未修改：{candidate}")
+            ui.pause()
+            return
+        if self.config.active == group.name:
+            self._load_group_paths(group)
+        self.dirty = True
+        self._save_config()
+        ui.pause()
+
+    def _edit_group_mode(self, group: cfgmod.Group) -> None:
+        ui.section("改同步模式")
+        print("  1) 全量 —— 整个正本 → 整个镜像")
+        print(f"  2) 只同步子目录列表 —— 当前 {len(group.subdirs)} 个")
+        raw = ui.ask("选择模式", "1" if group.mode == "full" else "2")
+        if raw == "1":
+            group.mode = "full"
+        elif raw == "2":
+            group.mode = "subdirs"
+            if not group.subdirs:
+                ui.warn("这个编组还没有子目录，稍后在主菜单 [6] 里添加。")
+        else:
+            ui.warn("输入无效，保持不变。")
+            ui.pause()
+            return
+        self.dirty = True
+        self._save_config()
+        ui.pause()
+
+    def _edit_group_batch(self, group: cfgmod.Group) -> None:
+        ui.section("参与批量")
+        ui.info("关掉后，「同步全部编组」会跳过它；单独选它同步不受影响。")
+        group.in_batch = ui.ask_yes_no("参与「同步全部编组」？", group.in_batch)
+        self.dirty = True
+        self._save_config()
+        ui.pause()
+
+    def _edit_group_candidates(self, group: cfgmod.Group) -> None:
+        ui.section("候选路径")
+        ui.info("第一个之外的都是备选：只有第一个不存在时才会用上（换盘符用）。")
+        changed = False
+        for kind, label in (("source", "正本"), ("target", "镜像")):
+            paths = group.source if kind == "source" else group.target
+            ui.blank()
+            if not paths:
+                print(f"  {label}：未设置")
+                continue
+            print(f"  {label}：")
+            for index, path in enumerate(paths, 1):
+                print(f"    {index}) {path}")
+            if len(paths) > 1 and ui.ask_yes_no(f"清掉{label}的备选，只留第 1 个？", False):
+                setattr(group, kind, paths[:1])
+                changed = True
+                ui.ok(f"{label}候选已清到 1 个。")
+        if changed:
+            if self.config.active == group.name:
+                self._load_group_paths(group)
+            self.dirty = True
+            self._save_config()
+        ui.pause()
+
+    def _delete_groups(self) -> None:
+        if len(self.config.groups) <= 1:
+            ui.warn("只剩一个编组，不能删除（可以先新建一个再删）。")
+            ui.pause()
+            return
+        picked = ui.ask_indices("要删除哪个编组（输入序号，可多选）", len(self.config.groups))
+        if not picked:
+            return
+        for index in sorted(picked, reverse=True):
+            group = self.config.groups[index - 1]
+            if not ui.ask_yes_no(f"删除编组「{group.name}」？（只删配置，不动硬盘文件）", False):
+                continue
+            self.config.remove_group(group.name)
+            ui.ok(f"已删除编组：{group.name}")
+        self._load_group_paths()
+        self.dirty = True
+        self._save_config()
         ui.pause()
 
     # ------------------------------------------------------------------
@@ -728,8 +1137,8 @@ class App:
             elif choice == "3":
                 self._subdirs_remove()
             elif choice == "4":
-                if self.config.subdirs and ui.ask_yes_no("确认清空整个子目录列表？", False):
-                    self.config.subdirs = []
+                if self.group.subdirs and ui.ask_yes_no("确认清空整个子目录列表？", False):
+                    self.group.subdirs = []
                     self._save_config()
                     ui.ok("列表已清空。")
                     ui.pause()
@@ -738,13 +1147,13 @@ class App:
                 ui.pause()
 
     def _print_subdir_table(self) -> None:
-        if not self.config.subdirs:
+        if not self.group.subdirs:
             print(ui.dim("  （空列表，同步时等同于全量）"))
             ui.blank()
             return
         print(f"  {'序号':<4}{'子目录':<30}{'正本':<8}{'镜像'}")
         print(ui.dim("  " + "-" * 58))
-        for index, name in enumerate(self.config.subdirs, 1):
+        for index, name in enumerate(self.group.subdirs, 1):
             source_ok = bool(self.source and (self.source / name).is_dir())
             target_ok = bool(self.target and (self.target / name).is_dir())
             marker = "有" if source_ok else "缺"
@@ -767,7 +1176,7 @@ class App:
             return
         ui.section("正本文件夹下的子目录")
         for index, name in enumerate(entries, 1):
-            mark = ui.green(" 已选") if name in self.config.subdirs else ""
+            mark = ui.green(" 已选") if name in self.group.subdirs else ""
             print(f"  [{index:<2}] {name}{mark}")
         ui.blank()
         picked = ui.ask_indices("输入要加入列表的序号", len(entries))
@@ -776,8 +1185,8 @@ class App:
         added = 0
         for index in picked:
             name = entries[index - 1]
-            if name not in self.config.subdirs:
-                self.config.subdirs.append(name)
+            if name not in self.group.subdirs:
+                self.group.subdirs.append(name)
                 added += 1
         if added:
             self._save_config()
@@ -798,10 +1207,10 @@ class App:
             if not cleaned:
                 ui.error(f"无效的子目录名：{raw}（不能是绝对路径，也不能包含 ..）")
                 continue
-            if cleaned in self.config.subdirs:
+            if cleaned in self.group.subdirs:
                 ui.info(f"已在列表中：{cleaned}")
                 continue
-            self.config.subdirs.append(cleaned)
+            self.group.subdirs.append(cleaned)
             added.append(cleaned)
         if added:
             self._save_config()
@@ -809,15 +1218,15 @@ class App:
             ui.pause()
 
     def _subdirs_remove(self) -> None:
-        if not self.config.subdirs:
+        if not self.group.subdirs:
             ui.warn("列表是空的。")
             ui.pause()
             return
-        picked = ui.ask_indices("输入要移除的序号", len(self.config.subdirs))
+        picked = ui.ask_indices("输入要移除的序号", len(self.group.subdirs))
         if not picked:
             return
         for index in sorted(picked, reverse=True):
-            name = self.config.subdirs.pop(index - 1)
+            name = self.group.subdirs.pop(index - 1)
             ui.info(f"已移除：{name}")
         self._save_config()
         ui.pause()
@@ -830,6 +1239,7 @@ class App:
             ui.clear()
             ui.header("配置与环境")
             ui.kv("工具目录", str(self.script_dir))
+            ui.kv("当前编组", f"{self.group.name} · {self.group.mode_text()}")
             ui.kv("配置文件", str(self.config_path) + ("" if self.config_path.exists() else "  （尚未创建）"))
             ui.kv("日志目录", str(self.log_dir))
             ui.kv("rclone", str(self.rclone_exe) if self.rclone_exe else "未找到")
@@ -1042,10 +1452,12 @@ class App:
         ui.pause()
 
     def _save_config(self) -> bool:
-        if self.source is not None:
-            self.config.source = self._merge_candidates(self.config.source, self.source)
-        if self.target is not None:
-            self.config.target = self._merge_candidates(self.config.target, self.target)
+        # 把解析出来的路径记回编组；命令行临时指定的不写进去
+        group = self.group
+        if self.source is not None and not self.args.source:
+            group.source = self._merge_candidates(group.source, self.source)
+        if self.target is not None and not self.args.target:
+            group.target = self._merge_candidates(group.target, self.target)
         try:
             cfgmod.save(self.config_path, self.config)
         except cfgmod.ConfigError as exc:
@@ -1105,6 +1517,8 @@ class App:
             ui.error(message)
         locate.clear_version_cache()
         self._resolve_rclone()
+        # 更新后如果还待在带版本号的文件夹里，顺手整理成 rclone\
+        self._tidy_rclone_dir(ask=False)
         ui.pause()
 
     # ------------------------------------------------------------------
@@ -1173,14 +1587,16 @@ class App:
         command = self.args.command
         if command == "info":
             return self._cmd_info()
+        if command == "groups":
+            return self._cmd_groups()
         if command == "check-update":
             return self._cmd_check_update()
         if command == "update":
             return self._cmd_update()
-        if command in ("analyze", "analyze-sub"):
-            return self._cmd_analyze(subdirs=command == "analyze-sub")
-        if command in ("sync", "sync-sub"):
-            return self._cmd_sync(subdirs=command == "sync-sub")
+        if command == "analyze":
+            return self._cmd_analyze()
+        if command == "sync":
+            return self._cmd_sync()
         raise AppError(f"未知命令：{command}")
 
     def _cmd_info(self) -> int:
@@ -1191,11 +1607,23 @@ class App:
         ui.kv("rclone", str(self.rclone_exe) if self.rclone_exe else "未找到")
         ui.kv("版本", locate.rclone_version(str(self.rclone_exe)) if self.rclone_exe else "-")
         ui.kv("rclone.conf", str(self.rclone_conf) if self.rclone_conf else "（未使用）")
+        ui.kv("当前编组", f"{self.group.name} · {self.group.mode_text()}")
+        ui.kv("编组总数", f"{len(self.config.groups)} 个：{'、'.join(self.config.group_names())}")
         ui.kv("正本", str(self.source) if self.source else "未设置")
         ui.kv("镜像", str(self.target) if self.target else "未设置")
-        ui.kv("子目录", "、".join(self.config.subdirs) if self.config.subdirs else "（空）")
+        ui.kv("子目录", "、".join(self.group.subdirs) if self.group.subdirs else "（空）")
         ui.blank()
         print(json.dumps(self.config.to_dict(), ensure_ascii=False, indent=2))
+        return 0
+
+    def _cmd_groups(self) -> int:
+        ui.header("编组一览")
+        for index, group in enumerate(self.config.groups, 1):
+            mark = ui.cyan("→") if group.name == self.config.active else " "
+            batch = "" if group.in_batch else ui.dim("   [不参与批量]")
+            source, target = self._resolve_group_paths(group)
+            print(f"  {mark} {index}. {group.name} · {group.mode_text()}{batch}")
+            print(ui.dim(f"       {source if source else '未设置'}  →  {target if target else '未设置'}"))
         return 0
 
     def _cmd_check_update(self) -> int:
@@ -1232,91 +1660,100 @@ class App:
             ui.error(str(exc))
             return 1
         (ui.ok if ok else ui.error)(message)
+        if ok:
+            self._resolve_rclone()
+            self._tidy_rclone_dir(ask=False)
         return 0 if ok else 1
 
     def _require_paths(self) -> None:
         if not self.ensure_paths():
             raise AppError("正本 / 镜像路径未就绪，已中止。")
 
-    def _cmd_analyze(self, *, subdirs: bool) -> int:
+    def _cmd_analyze(self) -> int:
+        if getattr(self.args, "all_groups", False):
+            return self._cmd_analyze_batch()
         self._require_paths()
-        assert self.source is not None and self.target is not None
+        if self.source is None or self.target is None:
+            return 2
         if self._preflight() is None:
             return 2
-        if not subdirs:
-            result = self._run(self.source, self.target, dry_run=True, label="all", position="全部")
-            return 0 if result.ok else 3
+        if self.group.mode == "subdirs" and not self._ensure_subdirs():
+            return 2
+        previews = self._preview_jobs(self.group, self.source, self.target)
+        if previews is None:
+            return 2
+        return 0 if all(item.ok for item in previews) else 3
 
-        if not self._ensure_subdirs():
-            return 2
-        pairs, missing = self._collect_subdir_pairs()
-        for name in missing:
-            ui.warn(f"正本里没有这个子目录，已跳过：{name}")
-        if not pairs:
-            ui.error("没有可处理的子目录。")
-            return 2
-        codes = []
-        for index, (name, source_dir, target_dir) in enumerate(pairs, 1):
-            result = self._run(
-                source_dir,
-                target_dir,
-                dry_run=True,
-                label=f"sub-{name}",
-                position=f"子目录 {index}/{len(pairs)}：{name}",
-            )
-            codes.append(result.ok)
+    def _cmd_analyze_batch(self) -> int:
+        codes: list[bool] = []
+        for group in self._batch_groups():
+            ui.section(f"编组：{group.name} · {group.mode_text()}")
+            source, target = self._resolve_group_paths(group)
+            if source is None or target is None:
+                ui.warn("跳过：这个编组还没有设置正本 / 镜像。")
+                codes.append(False)
+                continue
+            if self._preflight(source, target, allow_prompt=False) is None:
+                codes.append(False)
+                continue
+            previews = self._preview_jobs(group, source, target)
+            codes.append(bool(previews) and all(item.ok for item in previews))
         return 0 if all(codes) else 3
 
-    def _cmd_sync(self, *, subdirs: bool) -> int:
+    def _cmd_sync(self) -> int:
+        if getattr(self.args, "all_groups", False):
+            return self._cmd_sync_batch()
         self._require_paths()
-        assert self.source is not None and self.target is not None
+        if self.source is None or self.target is None:
+            return 2
         if self._preflight() is None:
             return 2
-
-        if not subdirs:
-            preview = self._run(self.source, self.target, dry_run=True, label="all", position="全部")
-            if not self._confirm("全部", [preview]):
-                return 4
-            result = self._run(self.source, self.target, dry_run=False, label="all", position="全部")
-            return 0 if result.ok else 3
-
-        if not self._ensure_subdirs():
+        if self.group.mode == "subdirs" and not self._ensure_subdirs():
             return 2
-        pairs, missing = self._collect_subdir_pairs()
-        for name in missing:
-            ui.warn(f"正本里没有这个子目录，已跳过：{name}")
-        if not pairs:
-            ui.error("没有可处理的子目录。")
+        previews = self._preview_jobs(self.group, self.source, self.target)
+        if previews is None:
             return 2
-        previews = [
-            self._run(
-                source_dir,
-                target_dir,
-                dry_run=True,
-                label=f"sub-{name}",
-                position=f"子目录 {index}/{len(pairs)}：{name}",
-            )
-            for index, (name, source_dir, target_dir) in enumerate(pairs, 1)
-        ]
-        if not self._confirm(f"{len(pairs)} 个子目录", previews):
+        plan = _Plan(self.group, self.source, self.target, previews)
+        if not self._confirm([plan]):
+            return 4
+        failed = self._execute_jobs(self.group, self.source, self.target)
+        ui.section("结果")
+        if failed:
+            ui.error(f"{len(failed)} 个任务失败，详见日志。")
+            return 3
+        ui.ok("全部完成。")
+        return 0
+
+    def _cmd_sync_batch(self) -> int:
+        plans: list[_Plan] = []
+        for group in self._batch_groups():
+            ui.section(f"编组：{group.name} · {group.mode_text()}")
+            source, target = self._resolve_group_paths(group)
+            if source is None or target is None:
+                ui.warn("跳过：这个编组还没有设置正本 / 镜像。")
+                continue
+            if self._preflight(source, target, allow_prompt=False) is None:
+                ui.warn("跳过：执行前检查没通过。")
+                continue
+            previews = self._preview_jobs(group, source, target)
+            if previews is None:
+                continue
+            plans.append(_Plan(group, source, target, previews))
+        if not plans:
+            ui.warn("没有可以执行的编组。")
+            return 2
+        if not self._confirm(plans):
             return 4
         failures = 0
-        for index, (name, source_dir, target_dir) in enumerate(pairs, 1):
-            result = self._run(
-                source_dir,
-                target_dir,
-                dry_run=False,
-                label=f"sub-{name}",
-                position=f"子目录 {index}/{len(pairs)}：{name}",
-            )
-            if not result.ok:
-                failures += 1
+        for plan in plans:
+            ui.section(f"同步编组：{plan.group.name}")
+            failures += len(self._execute_jobs(plan.group, plan.source, plan.target))
         ui.section("批量结果")
         if failures:
-            ui.error(f"{failures}/{len(pairs)} 个子目录失败，详见日志。")
-        else:
-            ui.ok(f"{len(pairs)} 个子目录全部成功。")
-        return 0 if failures == 0 else 3
+            ui.error(f"{failures} 个任务失败，详见日志。")
+            return 3
+        ui.ok(f"{len(plans)} 个编组全部完成。")
+        return 0
 
     # ==================================================================
     # 收尾
@@ -1344,15 +1781,25 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "示例：\n"
             "  python main.py                 交互菜单（推荐日常使用）\n"
-            "  python main.py analyze         只分析全量差异\n"
-            "  python main.py sync -y         分析并直接同步（危险，确认无误再用）\n"
-            "  python main.py sync-sub       只同步子目录列表\n"
+            "  python main.py analyze         分析当前编组\n"
+            "  python main.py analyze --all   分析所有参与批量的编组\n"
+            "  python main.py sync            分析并确认后同步当前编组\n"
+            "  python main.py sync -y         跳过确认直接同步（危险，先看清楚预览）\n"
+            "  python main.py sync --all -y   同步全部编组\n"
+            "  python main.py groups          列出所有编组\n"
             "  python main.py check-update    检查 rclone 是否有新版本\n"
             "  python main.py update          更新 rclone\n"
-            "  python main.py info            打印当前检测到的环境\n"
+            "  python main.py info            打印当前检测到的环境与配置\n"
         ),
     )
     parser.add_argument("command", nargs="?", default="menu", choices=_COMMANDS, help="要执行的动作，默认 menu")
+    parser.add_argument("--group", metavar="NAME", help="本次操作哪个编组（默认用配置文件里记住的那个）")
+    parser.add_argument(
+        "--all-groups",
+        dest="all_groups",
+        action="store_true",
+        help="analyze / sync 时操作所有参与批量的编组",
+    )
     parser.add_argument("--source", help="临时指定正本目录（不写入配置）")
     parser.add_argument("--target", help="临时指定镜像目录（不写入配置）")
     parser.add_argument("--rclone", help="rclone.exe 的路径")

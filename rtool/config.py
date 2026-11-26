@@ -1,4 +1,4 @@
-﻿"""配置文件的读写、校验与旧版迁移。
+"""配置文件的读写、校验与旧版迁移。
 
 设计要点：
 * 配置就放在脚本同目录的 config.json，整个文件夹拷走即可换机器；
@@ -21,7 +21,14 @@ from typing import Any
 CONFIG_FILENAME = "config.json"
 LEGACY_PATH_FILE = "rclone_sync_config.txt"
 LEGACY_SUBDIR_FILE = "rclone_subdirs.txt"
-CONFIG_VERSION = 1
+CONFIG_VERSION = 2
+DEFAULT_GROUP_NAME = "默认"
+
+# 编组的同步模式：全量 / 按子目录列表
+GROUP_MODES: dict[str, str] = {
+    "full": "全量",
+    "subdirs": "子目录列表",
+}
 
 # 与原 bat 相同的四项公共参数；原来的 --exclude "" 是没有任何作用的占位符，已去掉
 DEFAULT_COMMON_ARGS: list[str] = [
@@ -62,12 +69,13 @@ class AnswerDefault:
 
 ANSWER_DEFAULTS: tuple[AnswerDefault, ...] = (
     AnswerDefault("create_target", "创建镜像文件夹时", "「镜像文件夹还不存在，创建？」", True),
-    AnswerDefault("continue_warnings", "有提示仍要继续", "执行前检查出现警告后的「仍要继续吗？」", True),
     AnswerDefault("save_config", "保存配置", "路径 / 设置有改动后的「保存到配置文件？」", True),
     AnswerDefault("update_rclone", "更新 rclone 前确认", "「现在更新？」", True),
     AnswerDefault("open_log_file", "看完日志打开文件", "「用默认程序打开这个日志文件？」", False),
     AnswerDefault("sync_enter_yes", "同步确认回车=Y", "确认分级是宽松 / 标准时，「确认开始同步？」直接回车", False),
 )
+# v2.0.0 之前的「有警告时是否继续」，现在执行前检查不再二次追问，这个键已废弃
+_DEPRECATED_ANSWER_KEYS = {"continue_warnings"}
 ANSWER_DEFAULT_MAP: dict[str, AnswerDefault] = {spec.key: spec for spec in ANSWER_DEFAULTS}
 
 
@@ -76,12 +84,72 @@ class ConfigError(Exception):
 
 
 @dataclass
-class Config:
+class Group:
+    """一个编组 = 一套完整的备份设定：正本 + 镜像 + 自己的子目录列表 + 模式。
+
+    每对「正本 → 镜像」只属于一个编组；需要多个目录对就建多个编组，
+    再用「同步全部编组」一次性跑完。
+    """
+
+    name: str = DEFAULT_GROUP_NAME
     source: list[str] = field(default_factory=list)
     target: list[str] = field(default_factory=list)
+    subdirs: list[str] = field(default_factory=list)
+    mode: str = "full"  # full / subdirs
+    in_batch: bool = True  # 是否参与「全部编组」批量
+    extra_args: list[str] | None = None  # 只有这个编组自己的额外参数；None = 用全局
+
+    def path_candidates(self, kind: str) -> list[str]:
+        values = self.source if kind == "source" else self.target
+        return [expand_path(v) for v in values if expand_path(v)]
+
+    def mode_text(self) -> str:
+        text = GROUP_MODES.get(self.mode, "全量")
+        if self.mode == "subdirs":
+            return f"{text}（{len(self.subdirs)} 个）"
+        return text
+
+    def to_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "name": self.name,
+            "source": list(self.source),
+            "target": list(self.target),
+            "subdirs": list(self.subdirs),
+            "mode": self.mode,
+            "in_batch": self.in_batch,
+        }
+        if self.extra_args is not None:
+            data["extra_args"] = list(self.extra_args)
+        return data
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any], notes: list[str] | None = None) -> "Group":
+        notes = notes if notes is not None else []
+        name = _as_str(data.get("name")) or DEFAULT_GROUP_NAME
+        subdirs = _as_subdir_list(data.get("subdirs"), notes)
+        mode = _as_str(data.get("mode")).lower()
+        if mode not in GROUP_MODES:
+            # 没写 mode 时按有没有子目录猜：有子目录就是子目录模式
+            mode = "subdirs" if subdirs else "full"
+        raw_extra = data.get("extra_args")
+        extra = None if raw_extra is None else _as_arg_list(raw_extra, [], notes)
+        return cls(
+            name=name,
+            source=_as_path_list(data.get("source"), "source", notes),
+            target=_as_path_list(data.get("target"), "target", notes),
+            subdirs=subdirs,
+            mode=mode,
+            in_batch=bool(data.get("in_batch", True)),
+            extra_args=extra,
+        )
+
+
+@dataclass
+class Config:
+    groups: list[Group] = field(default_factory=lambda: [Group()])
+    active: str = DEFAULT_GROUP_NAME
     rclone_path: str = ""
     rclone_config: str = ""
-    subdirs: list[str] = field(default_factory=list)
     common_args: list[str] = field(default_factory=lambda: list(DEFAULT_COMMON_ARGS))
     extra_args: list[str] = field(default_factory=list)
     check_space: bool = True
@@ -93,6 +161,57 @@ class Config:
     default_answers: dict[str, bool] = field(default_factory=dict)
     version: int = CONFIG_VERSION
 
+    # ---------------- 编组 ----------------
+    def group_names(self) -> list[str]:
+        return [group.name for group in self.groups]
+
+    def get_group(self, name: str) -> Group | None:
+        for group in self.groups:
+            if group.name == name:
+                return group
+        return None
+
+    def active_group(self) -> Group:
+        if not self.groups:
+            self.groups = [Group()]
+        found = self.get_group(self.active)
+        if found is not None:
+            return found
+        self.active = self.groups[0].name
+        return self.groups[0]
+
+    def use_group(self, name: str) -> Group:
+        group = self.get_group(name)
+        if group is None:
+            raise ConfigError(f"没有这个编组：{name}")
+        self.active = name
+        return group
+
+    def add_group(self, group: Group) -> Group:
+        base = group.name
+        existing = set(self.group_names())
+        if base in existing:
+            index = 2
+            while f"{base}-{index}" in existing:
+                index += 1
+            group.name = f"{base}-{index}"
+        self.groups.append(group)
+        return group
+
+    def remove_group(self, name: str) -> bool:
+        group = self.get_group(name)
+        if group is None:
+            return False
+        self.groups.remove(group)
+        if not self.groups:
+            self.groups = [Group()]
+        if self.active == name:
+            self.active = self.groups[0].name
+        return True
+
+    def batch_groups(self) -> list[Group]:
+        return [group for group in self.groups if group.in_batch]
+
     def answer_default(self, key: str) -> bool:
         if key in self.default_answers:
             return self.default_answers[key]
@@ -103,11 +222,10 @@ class Config:
     def to_dict(self) -> dict[str, Any]:
         return {
             "version": CONFIG_VERSION,
-            "source": list(self.source),
-            "target": list(self.target),
+            "active": self.active,
+            "groups": [group.to_dict() for group in self.groups],
             "rclone_path": self.rclone_path,
             "rclone_config": self.rclone_config,
-            "subdirs": list(self.subdirs),
             "common_args": list(self.common_args),
             "extra_args": list(self.extra_args),
             "check_space": self.check_space,
@@ -121,13 +239,49 @@ class Config:
     def from_dict(cls, data: dict[str, Any], notes: list[str] | None = None) -> "Config":
         notes = notes if notes is not None else []
         cfg = cls()
-        cfg.source = _as_path_list(data.get("source"), "source", notes)
-        cfg.target = _as_path_list(data.get("target"), "target", notes)
         cfg.rclone_path = _as_str(data.get("rclone_path"))
         cfg.rclone_config = _as_str(data.get("rclone_config"))
-        cfg.subdirs = _as_subdir_list(data.get("subdirs"), notes)
         cfg.common_args = _as_arg_list(data.get("common_args"), DEFAULT_COMMON_ARGS, notes)
         cfg.extra_args = _as_arg_list(data.get("extra_args"), [], notes)
+
+        raw_groups = data.get("groups")
+        if isinstance(raw_groups, list) and raw_groups:
+            groups: list[Group] = []
+            seen: set[str] = set()
+            for item in raw_groups:
+                if not isinstance(item, dict):
+                    notes.append("groups 里有一项不是对象，已跳过。")
+                    continue
+                group = Group.from_dict(item, notes)
+                if group.name in seen:
+                    index = 2
+                    while f"{group.name}-{index}" in seen:
+                        index += 1
+                    notes.append(f"编组重名，已把后一个改名为 {group.name}-{index}。")
+                    group.name = f"{group.name}-{index}"
+                seen.add(group.name)
+                groups.append(group)
+            cfg.groups = groups
+        else:
+            # v1 配置迁移：原来的 source/target/subdirs 变成一个叫「默认」的编组
+            source = _as_path_list(data.get("source"), "source", notes)
+            target = _as_path_list(data.get("target"), "target", notes)
+            subdirs = _as_subdir_list(data.get("subdirs"), notes)
+            if source or target or subdirs:
+                cfg.groups = [
+                    Group(
+                        name=DEFAULT_GROUP_NAME,
+                        source=source,
+                        target=target,
+                        subdirs=subdirs,
+                        mode="subdirs" if subdirs else "full",
+                    )
+                ]
+                notes.append("配置已升级为编组结构（v2）：原来的正本/镜像/子目录成了编组「默认」。")
+        cfg.active = _as_str(data.get("active")) or cfg.groups[0].name
+        if cfg.get_group(cfg.active) is None:
+            cfg.active = cfg.groups[0].name
+
         if "check_space" in data:
             cfg.check_space = bool(data.get("check_space"))
         if "confirm_level" in data:
@@ -145,6 +299,9 @@ class Config:
         raw_answers = data.get("default_answers")
         if isinstance(raw_answers, dict):
             for key, value in raw_answers.items():
+                if key in _DEPRECATED_ANSWER_KEYS:
+                    notes.append(f"default_answers 里的 {key} 已废弃（执行前检查不再二次追问），已忽略。")
+                    continue
                 if key not in ANSWER_DEFAULT_MAP:
                     notes.append(f"default_answers 里有未识别的项：{key}")
                     continue
@@ -165,11 +322,14 @@ class Config:
 
         known = {
             "version",
+            "active",
+            "groups",
+            # v1 的旧字段，迁移时读，写回去时不再出现
             "source",
             "target",
+            "subdirs",
             "rclone_path",
             "rclone_config",
-            "subdirs",
             "common_args",
             "extra_args",
             "check_space",
@@ -183,11 +343,6 @@ class Config:
         if unknown:
             notes.append("配置里有未识别的字段（已忽略）：" + "、".join(unknown))
         return cfg
-
-    # ---------------- 便捷方法 ----------------
-    def path_candidates(self, kind: str) -> list[str]:
-        values = self.source if kind == "source" else self.target
-        return [expand_path(v) for v in values if expand_path(v)]
 
 
 # --------------------------------------------------------------------------
@@ -281,11 +436,11 @@ def expand_path(value: str) -> str:
 # --------------------------------------------------------------------------
 # 读写
 # --------------------------------------------------------------------------
-def load(path: Path) -> tuple[Config, list[str]]:
-    """读取配置；文件不存在时返回空配置。返回 (配置, 提示信息列表)。"""
+def load(path: Path) -> tuple[Config, list[str], bool]:
+    """读取配置；文件不存在时返回空配置。返回 (配置, 提示信息列表, 是否需要回写)。"""
     notes: list[str] = []
     if not path.exists():
-        return Config(), notes
+        return Config(), notes, False
     try:
         raw = path.read_text(encoding="utf-8-sig")
     except OSError as exc:
@@ -297,7 +452,7 @@ def load(path: Path) -> tuple[Config, list[str]]:
         except OSError as exc:
             raise ConfigError(f"无法读取配置文件 {path}：{exc}") from exc
     if not raw.strip():
-        return Config(), notes
+        return Config(), notes, False
     try:
         data = json.loads(raw)
     except json.JSONDecodeError as exc:
@@ -308,10 +463,16 @@ def load(path: Path) -> tuple[Config, list[str]]:
             notes.append(f"配置文件格式错误（{exc}），已改名保留为 {backup.name}，本次使用默认配置。")
         except OSError:
             notes.append(f"配置文件格式错误（{exc}），本次使用默认配置。")
-        return Config(), notes
+        return Config(), notes, False
     if not isinstance(data, dict):
         raise ConfigError(f"配置文件 {path} 的顶层应该是一个 JSON 对象。")
-    return Config.from_dict(data, notes), notes
+    cfg = Config.from_dict(data, notes)
+    # 旧版本（或还没写过 version 的）配置读进来后需要回写一次
+    try:
+        needs_save = int(data.get("version", 0)) != CONFIG_VERSION
+    except (TypeError, ValueError):
+        needs_save = True
+    return cfg, notes, needs_save
 
 
 def save(path: Path, config: Config) -> None:
@@ -386,6 +547,7 @@ def migrate_legacy(script_dir: Path) -> Config | None:
 
     config = Config()
     notes: list[str] = []
+    group = Group(name=DEFAULT_GROUP_NAME)
 
     if legacy_path.exists():
         for line in _read_text_any(legacy_path).splitlines():
@@ -398,17 +560,21 @@ def migrate_legacy(script_dir: Path) -> Config | None:
             if not value:
                 continue
             if key == "SOURCE":
-                config.source = [value]
+                group.source = [value]
             elif key == "TARGET":
-                config.target = [value]
+                group.target = [value]
 
     if legacy_subdir.exists():
         text = _read_text_any(legacy_subdir).strip()
         if text:
             raw_items = _split_legacy_list(text.replace(",", " "))
-            config.subdirs = _as_subdir_list(raw_items, notes)
-            if len(config.subdirs) != len(raw_items):
+            group.subdirs = _as_subdir_list(raw_items, notes)
+            if len(group.subdirs) != len(raw_items):
                 notes.append("旧子目录列表里有重复或空白项，已去重。")
+
+    group.mode = "subdirs" if group.subdirs else "full"
+    config.groups = [group]
+    config.active = group.name
 
     # 旧文件改名保留，同时把原始旧格式备份一份，方便用户对照
     for old in (legacy_path, legacy_subdir):
