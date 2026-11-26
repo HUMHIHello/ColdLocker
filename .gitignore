@@ -1,0 +1,41 @@
+# ---- 个人配置与运行产物（不要提交）----
+config.json
+config.json.tmp
+config.json.bak
+config.json.broken-*
+logs/
+
+# rclone 本体与它的配置文件
+rclone.exe
+rclone.exe.old
+rclone.exe.new
+rclone.old.exe
+rclone.conf
+rclone/
+rclone-*/
+rclone-v*
+
+# 便携 Python
+python/
+
+# 旧版 bat 用过的配置文件（迁移后会变成 *.legacy）
+rclone_sync_config.txt
+rclone_subdirs.txt
+*.legacy
+
+# 打包产物
+build/
+dist/
+.buildtmp/
+*.spec
+coldlocker.exe
+rclone-coldbackup.exe
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 系统垃圾
+Thumbs.db
+desktop.ini
+.DS_Store

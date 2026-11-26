@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "source": [],
+  "target": [],
+  "rclone_path": "",
+  "rclone_config": "",
+  "subdirs": [],
+  "common_args": [
+    "--checksum",
+    "--progress",
+    "--no-update-dir-modtime",
+    "--no-update-modtime"
+  ],
+  "extra_args": [],
+  "check_space": true,
+  "keep_logs": 30,
+  "log_level": "INFO",
+  "confirm_level": 3,
+  "default_answers": {}
+}
