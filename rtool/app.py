@@ -573,19 +573,31 @@ class App:
         ui.section(f"{'预演' if dry_run else '同步'}：{position or '全部'}")
         if dry_run:
             print(ui.dim("  正在比对差异，只读扫描，不会改动任何文件…"))
-        result = runner.run(
-            rclone_exe=self.rclone_exe,
-            source=source,
-            target=target,
-            dry_run=dry_run,
-            config=self.config,
-            rclone_conf=self.rclone_conf,
-            log_dir=self.log_dir,
-            label=label,
-            position=position,
-            quiet=dry_run and not self.verbose,
-            extra_args=self._extra_args_for(group),
-        )
+        # 屏幕上不出现 rclone 的任何输出（--verbose 除外），所以「还在跑、做到哪了」
+        # 全靠这一行进度：转圈 + 用时 + 从日志统计块里算出来的数字。
+        progress: ui.Progress | None = None
+        on_progress = None
+        if not self.verbose:
+            progress = ui.Progress("分析中" if dry_run else "同步中")
+            on_progress = lambda state: progress.update(runner.progress_text(state))
+        try:
+            result = runner.run(
+                rclone_exe=self.rclone_exe,
+                source=source,
+                target=target,
+                dry_run=dry_run,
+                config=self.config,
+                rclone_conf=self.rclone_conf,
+                log_dir=self.log_dir,
+                label=label,
+                position=position,
+                quiet=not self.verbose,
+                extra_args=self._extra_args_for(group),
+                progress=on_progress,
+            )
+        finally:
+            if progress is not None:
+                progress.close()
         self._report(result)
         if result.interrupted:
             raise ui.UserAbort()

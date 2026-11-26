@@ -14,6 +14,8 @@ import os
 import re
 import shutil
 import sys
+import threading
+import time
 import unicodedata
 
 __all__ = [
@@ -28,6 +30,7 @@ __all__ = [
     "warn",
     "error",
     "kv",
+    "Progress",
     "ask",
     "ask_yes_no",
     "ask_count",
@@ -48,6 +51,9 @@ __all__ = [
 ]
 
 _COLOR = False
+# 控制台是否支持 ANSI 转义序列（决定进度行能不能原地刷新）。
+# 老式 cmd 没开 VT 时写 \033[K 会变成乱码 "←[K"，那种情况退回「定时打一行」。
+_VT = False
 
 
 class UserAbort(Exception):
@@ -63,9 +69,10 @@ def setup_console() -> None:
     只有在真正的终端里才尝试改代码页，重定向到文件时改成 UTF-8 也不会有副作用，
     但避免去碰管道句柄。
     """
-    global _COLOR
+    global _COLOR, _VT
 
     isatty = bool(getattr(sys.stdout, "isatty", lambda: False)())
+    _VT = False
     if os.name == "nt":
         try:
             kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
@@ -80,12 +87,14 @@ def setup_console() -> None:
                 mode = ctypes.c_uint32()
                 if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
                     # ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
-                    kernel32.SetConsoleMode(handle, mode.value | 0x0004)
-                    _COLOR = True
+                    if kernel32.SetConsoleMode(handle, mode.value | 0x0004):
+                        _COLOR = True
+                        _VT = True
             except Exception:
                 _COLOR = False
     else:
         _COLOR = isatty
+        _VT = isatty
 
     # 用户显式要求无色，或输出被重定向时，都不上色
     if os.environ.get("NO_COLOR") or not isatty:
@@ -241,6 +250,112 @@ def error(message: str) -> None:
 
 def kv(key: str, value: str, key_width: int = 12) -> None:
     print(f"  {pad(key, key_width)}: {value}")
+
+
+# --------------------------------------------------------------------------
+# 进度
+# --------------------------------------------------------------------------
+# 只用 ASCII 转圈：Windows 控制台的老字体（新宋体、部分 Consolas 版本）不认
+# 盲文点字，那种好看的 ⠋⠙⠹ 会变成方块，反而像出错。
+_SPINNER = "|/-\\"
+
+
+def _elapsed_text(seconds: float) -> str:
+    """计时器写法：00:12 / 12:34 / 1:02:03（只取整秒，不四舍五入）。"""
+    total = int(max(0.0, seconds))
+    minutes, sec = divmod(total, 60)
+    if minutes >= 60:
+        hours, minutes = divmod(minutes, 60)
+        return f"{hours}:{minutes:02d}:{sec:02d}"
+    return f"{minutes:02d}:{sec:02d}"
+
+
+class Progress:
+    """一行原地刷新的「还在跑」提示：转圈 + 已用时间 + 当前进度。
+
+    为什么需要它：屏幕上的约定是只说本工具自己的话（rclone 的输出全部进日志），
+    所以一次比对 / 同步只要跑得久一点，屏幕上就一个字都不动，很容易被当成卡死。
+    这一行专门回答两件事：任务还活着，以及已经做到哪儿了。
+
+    终端里用 \\r 原地改写，只占一行、不滚屏；输出被重定向（不是终端），
+    或者控制台不支持 ANSI 转义时，改成每隔 plain_interval 秒打一行，
+    免得往管道或文件里塞满回车、也免得老控制台显示出 "←[K" 这种乱码。
+    """
+
+    def __init__(
+        self,
+        label: str,
+        *,
+        redraw_interval: float = 0.12,
+        plain_interval: float = 15.0,
+    ) -> None:
+        self.label = label
+        self._inline = bool(getattr(sys.stdout, "isatty", lambda: False)()) and _VT
+        self._redraw_interval = redraw_interval
+        self._plain_interval = plain_interval
+        self._started = time.monotonic()
+        self._last_draw = 0.0
+        self._last_plain = 0.0
+        self._detail = ""
+        self._drawn = False
+        self._closed = False
+        self._lock = threading.Lock()
+
+    def update(self, detail: str = "") -> None:
+        """换一句进度说明（调用可以很频繁，内部会限流，不必自己计时间）。"""
+        with self._lock:
+            if self._closed:
+                return
+            if detail:
+                self._detail = detail
+            now = time.monotonic()
+            if self._inline:
+                if now - self._last_draw < self._redraw_interval:
+                    return
+                self._last_draw = now
+            else:
+                if now - self._last_plain < self._plain_interval:
+                    return
+                self._last_plain = now
+            self._draw(now)
+
+    def _draw(self, now: float) -> None:
+        text = f"{self.label} · 用时 {_elapsed_text(now - self._started)}"
+        if self._detail:
+            text += f" · {self._detail}"
+        try:
+            if self._inline:
+                frame = _SPINNER[int(now * 8) % len(_SPINNER)]
+                prefix = f"  {frame} "
+                columns = shutil.get_terminal_size((80, 24)).columns
+                body = truncate(text, max(20, columns - dwidth(prefix) - 1))
+                sys.stdout.write("\r\033[K" + cyan(prefix) + body)
+                self._drawn = True
+            else:
+                print(f"  {text}")
+            sys.stdout.flush()
+        except (OSError, ValueError):
+            # 控制台被关掉了（用户直接关窗口）时，别因为刷进度再崩一次
+            self._closed = True
+
+    def close(self) -> None:
+        """收尾：把这一行擦掉，让后面的结果从行首开始打印。"""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            if self._inline and self._drawn:
+                try:
+                    sys.stdout.write("\r\033[K")
+                    sys.stdout.flush()
+                except (OSError, ValueError):
+                    pass
+
+    def __enter__(self) -> "Progress":
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
 
 
 # --------------------------------------------------------------------------
